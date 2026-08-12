@@ -349,6 +349,58 @@
   </div>
   {% endif %}
 
+  {# ── On Hand by Location — universal raw-count editor. Shows for any item
+       whose mode has locations (Box/Case, Prep Food, Wings/Raw Protein/
+       Portion Packs, and any custom admin-defined mode like Liquor Cases),
+       regardless of category settings. A location left blank stays
+       box-tracked (computed from received lots); typing a number overrides
+       it directly, bypassing box/lot math for that location until cleared. #}
+  {% if not is_simple and locations and can_edit_inventory %}
+  <div style="height:12px;"></div>
+  <div class="card" style="padding:14px;">
+    <div class="strong" style="margin-bottom:4px;">On Hand by Location</div>
+    <div class="muted smalltxt" style="margin-bottom:12px;">
+      Type an exact count for a location to override the box-tracked number. Leave blank to keep it based on received boxes.
+    </div>
+    <form class="form" method="POST" action="/items/{{ item.id }}/location_overrides">
+      <div class="grid3">
+        {% for loc in locations %}
+        {% set computed = totals[loc.key ~ '_units'] if totals else 0 %}
+        <div class="field">
+          <label>{{ loc.label }}{% if location_overrides and loc.key in location_overrides %} <span class="muted smalltxt">(manual)</span>{% endif %}</label>
+          <input class="input loc-override-input" type="number" min="0" step="1"
+                 name="loc_{{ loc.key }}" data-upb="{{ item.default_units_per_box or '' }}"
+                 value="{{ location_overrides[loc.key] if location_overrides and loc.key in location_overrides else '' }}"
+                 placeholder="{{ computed }} (box-tracked)">
+          <div class="muted smalltxt loc-box-hint">&nbsp;</div>
+        </div>
+        {% endfor %}
+      </div>
+      <div class="actions" style="justify-content:flex-end; margin-top:10px;">
+        <button class="btn primary" type="submit">Save Counts</button>
+      </div>
+    </form>
+  </div>
+  <script>
+  (function() {
+    document.querySelectorAll('.loc-override-input').forEach(function(input) {
+      var hint = input.parentElement.querySelector('.loc-box-hint');
+      var upb = parseInt(input.dataset.upb, 10);
+      function update() {
+        var val = parseInt(input.value, 10);
+        if (!upb || upb < 1 || isNaN(val) || val < 0) { hint.textContent = ' '; return; }
+        var boxes = Math.floor(val / upb);
+        var rem = val % upb;
+        hint.textContent = '≈ ' + boxes + ' box' + (boxes === 1 ? '' : 'es') +
+          (rem ? ' + ' + rem : '') + ' (' + upb + '/box)';
+      }
+      input.addEventListener('input', update);
+      update();
+    });
+  })();
+  </script>
+  {% endif %}
+
   {# ── Simple Count + has_cooler_stock: receive boxes into cooler stock ── #}
   {% if is_simple and has_cooler_stock and can_edit_inventory %}
   <div style="height:12px;"></div>

@@ -58,10 +58,15 @@
       </div>
     {% endif %}
     {% for loc in locations %}
+      {% set loc_boxes = totals[loc.key ~ '_boxes'] if totals else 0 %}
       <div class="card mini">
-        <div class="muted">{{ loc.label }} Boxes</div>
-        <div class="big">{{ totals[loc.key ~ '_boxes'] if totals else 0 }}</div>
-        <div class="muted smalltxt">Not consumed</div>
+        <div class="muted">{{ loc.label }}</div>
+        <div class="big">{{ totals[loc.key ~ '_units'] if totals else 0 }}</div>
+        {% if location_overrides and loc.key in location_overrides %}
+        <div class="muted smalltxt">Manual count</div>
+        {% else %}
+        <div class="muted smalltxt">{{ loc_boxes }} box{{ '' if loc_boxes == 1 else 'es' }}</div>
+        {% endif %}
       </div>
     {% endfor %}
     {% if not locations %}

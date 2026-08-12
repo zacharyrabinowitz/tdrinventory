@@ -913,6 +913,12 @@ class Item(db.Model):
     # hardcoded low-stock threshold.
     par_level = db.Column(db.Integer, nullable=True)
 
+    # Raw manual on-hand override per location (JSON: {"cooler": 42, ...}).
+    # Works for any mode's location set (lot-tracking, generic, custom).
+    # A location with an entry here shows that number directly on the item
+    # page instead of the lot-derived count, bypassing box/lot math for it.
+    location_overrides = db.Column(db.Text, nullable=True)
+
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 
@@ -1981,6 +1987,7 @@ def run_migrations():
     sqlite_add_column_if_missing("items", "on_hand_count", "INTEGER NOT NULL DEFAULT 0")
     sqlite_add_column_if_missing("items", "par_level", "INTEGER")
     sqlite_add_column_if_missing("items", "backup_stock", "INTEGER NOT NULL DEFAULT 0")
+    sqlite_add_column_if_missing("items", "location_overrides", "TEXT")
     sqlite_add_column_if_missing("beers", "units_per_case", "INTEGER")
     sqlite_add_column_if_missing("beer_orders", "order_unit", "VARCHAR(20) NOT NULL DEFAULT 'individual'")
     sqlite_add_column_if_missing("beer_orders", "case_size", "INTEGER")
@@ -3326,6 +3333,60 @@ def _apply_simple_item_on_hand(item: "Item", cat_cfg: dict, main_val: int, low_v
         item.on_hand_count = total
 
 
+def _get_location_overrides(item: "Item") -> dict[str, int]:
+    """Manual per-location on-hand overrides, keyed by location key. Works
+    for any mode's location set (not just Simple Count's fixed bar/cooler
+    columns) — used by lot-tracking/custom modes that have no other way to
+    set an initial or corrected count without going through box receiving."""
+    if not item.location_overrides:
+        return {}
+    try:
+        raw = json.loads(item.location_overrides)
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): int(v) for k, v in raw.items() if str(v).lstrip("-").isdigit()}
+    except Exception:
+        return {}
+
+
+def _set_location_overrides(item: "Item", overrides: dict[str, int]) -> None:
+    item.location_overrides = json.dumps(overrides) if overrides else None
+
+
+@app.post("/items/<int:item_id>/location_overrides")
+def save_location_overrides(item_id: int):
+    """Save raw manual on-hand counts per location, for any item/mode. A
+    blank field clears that location's override so it goes back to being
+    lot-derived (for modes that track lots) or left as-is (for modes that
+    don't)."""
+    guard = require_inventory_edit()
+    if guard:
+        return guard
+
+    item = Item.query.get_or_404(item_id)
+    inv_mode = get_item_mode(item)
+    loc_keys = mode_location_keys(inv_mode)
+    if not loc_keys:
+        flash("This item's mode has no locations to set.", "error")
+        return redirect(f"/items/{item_id}")
+
+    overrides = _get_location_overrides(item)
+    for lk in loc_keys:
+        raw = (request.form.get(f"loc_{lk}") or "").strip()
+        if raw == "":
+            overrides.pop(lk, None)
+        else:
+            n = to_int(raw, None)
+            if n is not None and n >= 0:
+                overrides[lk] = n
+
+    _set_location_overrides(item, overrides)
+    db.session.commit()
+
+    flash("On-hand counts saved.", "success")
+    return redirect(f"/items/{item_id}")
+
+
 @app.post("/items/<int:item_id>/generic_on_hand")
 def item_generic_on_hand(item_id: int):
     guard = require_inventory_edit()
@@ -4190,10 +4251,12 @@ def _compute_on_hand_map(items):
     box_qty_by_loc: dict[str, list[int]] = {}
     box_qty_all_locs_ids: list[int] = []
     unit_count_by_key: dict[tuple[str, str], list[int]] = {}
+    mode_by_item_id: dict[int, "InventoryMode"] = {}
     for i in items:
         mode = modes_by_slug.get((i.prep_type or "").lower())
         if not mode or mode.engine != "lot_tracking" or not mode.on_hand_style:
             continue
+        mode_by_item_id[i.id] = mode
         if mode.on_hand_style == "box_quantity":
             if mode.sums_all_locations:
                 box_qty_all_locs_ids.append(i.id)
@@ -4204,6 +4267,8 @@ def _compute_on_hand_map(items):
             loc = mode.on_hand_location_key or "cooler"
             state = mode.on_hand_state_key or "prepped"
             unit_count_by_key.setdefault((state, loc), []).append(i.id)
+
+    items_by_id = {i.id: i for i in items}
 
     if item_id_list:
         # box_quantity style: sum raw-lot quantity in the on-hand location × units_per_box
@@ -4218,19 +4283,42 @@ def _compute_on_hand_map(items):
             ).group_by(InventoryLot.item_id).all()
             for item_id, qty in rows:
                 on_hand[item_id] = int(round(float(qty or 0) * upb_map.get(item_id, 1)))
+            # A manual override on the on-hand location replaces the
+            # lot-derived total outright for that item.
+            for item_id in ids:
+                override = _get_location_overrides(items_by_id[item_id]).get(loc)
+                if override is not None:
+                    on_hand[item_id] = override
 
         # box_quantity style, no-prep-step modes: every location is equally
-        # sellable (nothing to prep), so sum quantity across ALL locations.
+        # sellable (nothing to prep), so sum quantity across ALL locations —
+        # per location though, so a manual override on one location (e.g.
+        # Cooler) can stand in for that location's lot-derived count while
+        # the rest keep coming from actual received boxes.
         if box_qty_all_locs_ids:
             rows = db.session.query(
-                InventoryLot.item_id,
+                InventoryLot.item_id, InventoryLot.storage,
                 func.coalesce(func.sum(InventoryLot.quantity), 0)
             ).filter(
                 InventoryLot.item_id.in_(box_qty_all_locs_ids),
                 InventoryLot.is_consumed == False
-            ).group_by(InventoryLot.item_id).all()
-            for item_id, qty in rows:
-                on_hand[item_id] = int(round(float(qty or 0) * upb_map.get(item_id, 1)))
+            ).group_by(InventoryLot.item_id, InventoryLot.storage).all()
+            lot_units_by_item_loc: dict[int, dict[str, float]] = {}
+            for item_id, loc_key, qty in rows:
+                lot_units_by_item_loc.setdefault(item_id, {})[loc_key] = (
+                    float(qty or 0) * upb_map.get(item_id, 1)
+                )
+
+            for item_id in box_qty_all_locs_ids:
+                mode = mode_by_item_id.get(item_id)
+                loc_keys_for_item = mode_location_keys(mode) if mode else []
+                overrides = _get_location_overrides(items_by_id[item_id])
+                lot_by_loc = lot_units_by_item_loc.get(item_id, {})
+                seen_locs = set(loc_keys_for_item) | set(lot_by_loc.keys()) | set(overrides.keys())
+                total = 0
+                for lk in seen_locs:
+                    total += overrides[lk] if lk in overrides else int(round(lot_by_loc.get(lk, 0)))
+                on_hand[item_id] = total
 
         # unit_count style: sum sellable-state lot count_units in the on-hand location
         for (state, loc), ids in unit_count_by_key.items():
@@ -4245,6 +4333,10 @@ def _compute_on_hand_map(items):
             ).group_by(InventoryLot.item_id).all()
             for item_id, units in rows:
                 on_hand[item_id] = int(units or 0)
+            for item_id in ids:
+                override = _get_location_overrides(items_by_id[item_id]).get(loc)
+                if override is not None:
+                    on_hand[item_id] = override
 
     return on_hand
 
@@ -6099,6 +6191,15 @@ def item_hub(item_id: int):
         totals[f"{loc}_boxes"] = totals.get(f"{loc}_boxes", 0) + box_count
         totals[f"{loc}_units"] = totals.get(f"{loc}_units", 0) + lot_units
 
+    # Manual per-location overrides stand in for the lot-derived unit count
+    # for that location (the box count is left alone — it stops meaning
+    # anything once a location is overridden; the template shows "manual"
+    # instead of a box count in that case).
+    location_overrides = _get_location_overrides(item)
+    for lk, val in location_overrides.items():
+        if lk in loc_keys:
+            totals[f"{lk}_units"] = val
+
     cooler_boxes_available = totals.get(f"{on_hand_loc}_boxes", 0)
     cooler_units_available = totals.get(f"{on_hand_loc}_units", 0)
 
@@ -6161,6 +6262,7 @@ def item_hub(item_id: int):
         cooler_units_available=cooler_units_available,
         current_on_hand=current_on_hand,
         totals=totals,
+        location_overrides=location_overrides,
         expiring_soon=expiring_soon,
         expiring_soon_count=expiring_soon_count,
         mode_obj=inv_mode,
@@ -6829,10 +6931,18 @@ def item_lots(item_id: int):
 
         rows.append({"lot": lot, "expires_on": exp, "days_left": left})
 
+    # Manual per-location overrides (set from the item's own page) stand in
+    # for the lot-derived unit count so both pages agree.
+    location_overrides = _get_location_overrides(item)
+    for lk, val in location_overrides.items():
+        if lk in loc_keys:
+            totals[f"{lk}_units"] = val
+
     start_num = next_lot_number(item.id)
     cat_cfg = _get_cat_cfg(item.category)
     return render_template("item_lots.html", item=item, rows=rows, totals=totals,
                            start_num=start_num, cat_cfg=cat_cfg, inv_mode=inv_mode,
+                           location_overrides=location_overrides,
                            states=[s.to_dict() for s in inv_mode.states] if inv_mode else [],
                            locations=[l.to_dict() for l in inv_mode.locations] if inv_mode else [])
 
