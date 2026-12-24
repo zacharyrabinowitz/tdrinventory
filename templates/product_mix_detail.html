@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card">
+  <div class="cardhead"><div><h1>{{ report.filename }}</h1><p class="muted">Imported {{ report.imported_at.strftime('%Y-%m-%d %H:%M') }} UTC</p></div>
+    <div class="actions"><a class="btn" href="{{ url_for('product_mix_index') }}">Product catalog</a>
+      <a class="btn" href="{{ url_for('product_mix_download', report_id=report.id) }}">Download original ZIP</a></div>
+  </div>
+  <h2>Report sections</h2>
+  <ul>{% for section in sections %}<li><a href="{{ url_for('product_mix_section', report_id=report.id, section=loop.index0) }}">{{ section }}</a></li>{% endfor %}</ul>
+  <h2>Product summary</h2>
+  <div style="overflow-x:auto"><table class="table">
+    <thead><tr><th>Product</th><th>Category</th><th>Qty sold</th><th>Avg. price</th><th>Item COGS</th></tr></thead>
+    <tbody>{% for row in rows %}<tr><td>{{ row.name }}{% if row.open_item %} (open item){% endif %}</td><td>{{ row.category }}</td><td>{{ row.quantity }}</td><td>{{ row.price if row.price is not none else '—' }}</td><td>{{ row.item_cogs if row.item_cogs is not none else '—' }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endblock %}

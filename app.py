@@ -7,6 +7,12 @@ import re
 import ast
 import operator
 import secrets
+import base64
+import hashlib
+import csv
+import zipfile
+import zlib
+from decimal import Decimal
 from dataclasses import dataclass
 from datetime import datetime, date, timedelta, timezone
 from typing import Optional, Any, Iterable, cast
@@ -20,8 +26,10 @@ from flask_sqlalchemy import SQLAlchemy
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from sqlalchemy import func, text, or_, and_
+from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.security import generate_password_hash, check_password_hash
 from io import BytesIO
+from product_mix import MAX_ARCHIVE_BYTES, parse_product_mix
 from sqlalchemy import text
 try:
     # Python 3.9+
@@ -920,6 +928,34 @@ class Item(db.Model):
     location_overrides = db.Column(db.Text, nullable=True)
 
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
+class ProductMixReport(db.Model):
+    __tablename__ = "product_mix_reports"
+
+    id = db.Column(db.Integer, primary_key=True)
+    filename = db.Column(db.String(255), nullable=False)
+    digest = db.Column(db.String(64), nullable=False, unique=True)
+    archive = db.Column(db.Text, nullable=False)
+    owner = db.Column(db.String(80), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="pending")
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    imported_at = db.Column(db.DateTime, nullable=True)
+
+
+class ProductMixProduct(db.Model):
+    __tablename__ = "product_mix_products"
+
+    id = db.Column(db.Integer, primary_key=True)
+    source_key = db.Column(db.String(420), nullable=False, unique=True)
+    name = db.Column(db.String(200), nullable=False)
+    category = db.Column(db.String(100), nullable=False, default="")
+    selling_price = db.Column(db.String(50), nullable=True)
+    item_cogs = db.Column(db.String(50), nullable=True)
+    item_id = db.Column(db.Integer, db.ForeignKey("items.id"), nullable=True)
+    beer_id = db.Column(db.Integer, db.ForeignKey("beers.id"), nullable=True)
+    item = db.relationship("Item")
+    beer = db.relationship("Beer")
 
 
 class InventoryLot(db.Model):
@@ -2392,8 +2428,58 @@ def beers_dashboard():
         "beers_dashboard.html",
         beers=beers,
         main_taps=main_taps,
-        lower_taps=lower_taps
+        lower_taps=lower_taps,
+        bulk_delete_token=session.setdefault("bulk_beer_delete_token", secrets.token_urlsafe(32))
+        if session.get("break_glass_admin") is True or can_manage_users() else None,
     )
+
+
+@app.post("/beers/bulk-delete")
+def beers_bulk_delete():
+    guard = require_admin()
+    if guard:
+        return guard
+    token = request.form.get("token", "")
+    if not token or not secrets.compare_digest(session.get("bulk_beer_delete_token", ""), token):
+        abort(400, "Invalid form token. Reload the page and try again.")
+    if request.form.get("confirmation", "").strip() != "DELETE":
+        flash("Type DELETE to confirm bulk deletion.", "error")
+        return redirect(url_for("beers_dashboard"))
+    raw_ids = request.form.getlist("beer_id")
+    if not raw_ids or len(raw_ids) > 2000 or any(
+        not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) <= 0
+        for value in raw_ids
+    ):
+        flash("Select valid beers to delete (up to 2,000 at a time).", "error")
+        return redirect(url_for("beers_dashboard"))
+    beer_ids = set(map(int, raw_ids))
+    beers = Beer.query.filter(Beer.id.in_(beer_ids)).all()
+    if len(beers) != len(beer_ids):
+        flash("A selected beer no longer exists. Reload and review your selection.", "error")
+        return redirect(url_for("beers_dashboard"))
+
+    try:
+        BeerTap.query.filter(BeerTap.beer_id.in_(beer_ids)).update({
+            BeerTap.beer_id: None, BeerTap.percent_remaining: 0,
+            BeerTap.tapped_on: None, BeerTap.notes: None,
+        }, synchronize_session=False)
+        BeerOrder.query.filter(BeerOrder.beer_id.in_(beer_ids)).delete(synchronize_session=False)
+        ProductMixProduct.query.filter(ProductMixProduct.beer_id.in_(beer_ids)).update(
+            {ProductMixProduct.beer_id: None}, synchronize_session=False
+        )
+        for beer in beers:
+            audit_log(action="delete", entity_type="Beer", entity_id=beer.id,
+                      message="Admin bulk delete (including tap assignments and beer orders)",
+                      details={"name": beer.name, "brewery": beer.brewery})
+            db.session.delete(beer)
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        app.logger.exception("Beer bulk deletion failed")
+        flash("Could not complete beer deletion. Check the beer list and server log.", "error")
+        return redirect(url_for("beers_dashboard"))
+    flash(f"Deleted {len(beers)} beer(s), their tap assignments and linked orders.", "success")
+    return redirect(url_for("beers_dashboard"))
 
 
 @app.get("/beers/taps/report.pdf")
@@ -6134,6 +6220,269 @@ def items_import_post():
         "success",
     )
     return render_template("items_import.html", ai_enabled=ai_enabled, result=result)
+
+
+# ============================================================
+# PRODUCT MIX REPORTS
+# ============================================================
+def _product_mix_owner():
+    return "break-glass" if session.get("break_glass_admin") else f"user:{session.get('user_id')}"
+
+
+def _product_mix_token():
+    if "product_mix_token" not in session:
+        session["product_mix_token"] = secrets.token_urlsafe(32)
+    return session["product_mix_token"]
+
+
+def _check_product_mix_token():
+    token = request.form.get("token", "")
+    if not secrets.compare_digest(session.get("product_mix_token", ""), token) or not token:
+        abort(400, "Invalid form token. Reload the page and try again.")
+
+
+def _product_mix_rows(report):
+    return parse_product_mix(base64.b64decode(report.archive, validate=True))
+
+
+@app.get("/product-mix")
+def product_mix_index():
+    guard = require_inventory_edit()
+    if guard:
+        return guard
+    reports = ProductMixReport.query.filter_by(status="imported").order_by(ProductMixReport.id.desc()).all()
+    products = ProductMixProduct.query.order_by(ProductMixProduct.name).all()
+    return render_template("product_mix.html", reports=reports, products=products, token=_product_mix_token())
+
+
+@app.post("/product-mix/upload")
+def product_mix_upload():
+    guard = require_inventory_edit()
+    if guard:
+        return guard
+    _check_product_mix_token()
+    upload = request.files.get("file")
+    if not upload or not upload.filename or not upload.filename.lower().endswith(".zip"):
+        flash("Choose a product mix ZIP file.", "error")
+        return redirect("/product-mix")
+    raw = upload.stream.read(MAX_ARCHIVE_BYTES + 1)
+    try:
+        parse_product_mix(raw)
+    except (ValueError, csv.Error, OSError, EOFError, NotImplementedError, zlib.error) as exc:
+        flash(f"Could not read the report: {exc}", "error")
+        return redirect("/product-mix")
+    digest = hashlib.sha256(raw).hexdigest()
+    existing = ProductMixReport.query.filter_by(digest=digest).first()
+    if existing:
+        if existing.status == "imported":
+            flash("This exact report has already been imported.", "error")
+            return redirect(url_for("product_mix_detail", report_id=existing.id))
+        if existing.owner != _product_mix_owner():
+            flash("This report is already awaiting review by another user.", "error")
+            return redirect("/product-mix")
+        return redirect(url_for("product_mix_review", report_id=existing.id))
+    report = ProductMixReport(
+        filename=os.path.basename(upload.filename.replace("\\", "/"))[:255],
+        digest=digest, archive=base64.b64encode(raw).decode("ascii"),
+        owner=_product_mix_owner(),
+    )
+    db.session.add(report)
+    db.session.commit()
+    return redirect(url_for("product_mix_review", report_id=report.id))
+
+
+def _product_mix_review_page(report, rows, selected=None):
+    items = Item.query.order_by(Item.name).all()
+    beers = Beer.query.order_by(Beer.name).all()
+    products = {p.source_key: p for p in ProductMixProduct.query.all()}
+    item_names = {}
+    beer_names = {}
+    for item in items:
+        item_names.setdefault(item.name.casefold(), []).append(item.id)
+    for beer in beers:
+        beer_names.setdefault(beer.name.casefold(), []).append(beer.id)
+    for index, row in enumerate(rows):
+        product = products.get(row["guid"])
+        if selected is not None:
+            row["selection"] = selected.get(str(index), "none")
+        elif product and product.item_id and product.item:
+            row["selection"] = f"item:{product.item_id}"
+        elif product and product.beer_id and product.beer:
+            row["selection"] = f"beer:{product.beer_id}"
+        elif row["open_item"]:
+            row["selection"] = "none"
+        elif len(beer_names.get(row["name"].casefold(), [])) > 1 or len(item_names.get(row["name"].casefold(), [])) > 1:
+            row["selection"] = "none"
+        elif beer_names.get(row["name"].casefold()) and item_names.get(row["name"].casefold()):
+            row["selection"] = "none"
+        elif len(beer_names.get(row["name"].casefold(), [])) == 1:
+            row["selection"] = f"beer:{beer_names[row['name'].casefold()][0]}"
+        elif len(item_names.get(row["name"].casefold(), [])) == 1:
+            row["selection"] = f"item:{item_names[row['name'].casefold()][0]}"
+        elif row["category"].lower().startswith("draft beer"):
+            row["selection"] = "new-beer"
+        else:
+            row["selection"] = "new-item"
+    return render_template("product_mix_review.html", report=report, rows=rows,
+                           items=items, beers=beers, token=_product_mix_token())
+
+
+@app.get("/product-mix/<int:report_id>/review")
+def product_mix_review(report_id):
+    guard = require_inventory_edit()
+    if guard:
+        return guard
+    report = ProductMixReport.query.get_or_404(report_id)
+    if report.status != "pending" or report.owner != _product_mix_owner():
+        abort(404)
+    return _product_mix_review_page(report, _product_mix_rows(report))
+
+
+@app.post("/product-mix/<int:report_id>/confirm")
+def product_mix_confirm(report_id):
+    guard = require_inventory_edit()
+    if guard:
+        return guard
+    _check_product_mix_token()
+    report = ProductMixReport.query.get_or_404(report_id)
+    if report.status != "pending" or report.owner != _product_mix_owner():
+        abort(404)
+    rows = _product_mix_rows(report)
+    selected = {str(i): request.form.get(f"selection_{i}", "") for i in range(len(rows))}
+    items = {item.id: item for item in Item.query.all()}
+    beers = {beer.id: beer for beer in Beer.query.all()}
+    beer_prices = {}
+    for index, row in enumerate(rows):
+        choice = selected[str(index)]
+        if choice in ("none", "new-item", "new-beer"):
+            continue
+        kind, separator, identifier = choice.partition(":")
+        if not separator or not identifier.isdecimal() or kind not in ("item", "beer"):
+            flash("A product has an invalid inventory selection.", "error")
+            return _product_mix_review_page(report, rows, selected), 400
+        target_id = int(identifier)
+        if target_id not in (items if kind == "item" else beers):
+            flash("An inventory selection no longer exists. Review the report again.", "error")
+            return _product_mix_review_page(report, rows, selected), 400
+        if kind == "beer" and row["price"] is not None:
+            if target_id in beer_prices and Decimal(beer_prices[target_id]) != Decimal(row["price"]):
+                flash("A beer was selected for products with different prices. Choose one price source.", "error")
+                return _product_mix_review_page(report, rows, selected), 400
+            beer_prices[target_id] = row["price"]
+
+    claimed = ProductMixReport.query.filter_by(
+        id=report.id, status="pending", owner=_product_mix_owner()
+    ).update({"status": "importing"}, synchronize_session=False)
+    if not claimed:
+        db.session.rollback()
+        flash("This report has already been processed.", "error")
+        return redirect("/product-mix")
+    products = {p.source_key: p for p in ProductMixProduct.query.all()}
+    categories = {c.value for c in ItemSetting.query.filter_by(setting_type="category").all()}
+    max_order = db.session.query(db.func.max(ItemSetting.display_order)).filter_by(setting_type="category").scalar() or 0
+    for index, row in enumerate(rows):
+        product = products.get(row["guid"])
+        if product is None:
+            product = ProductMixProduct(source_key=row["guid"], name=row["name"], category=row["category"])
+            db.session.add(product)
+            products[row["guid"]] = product
+        product.name = row["name"]
+        product.category = row["category"]
+        if row["price"] is not None:
+            product.selling_price = row["price"]
+        if row["item_cogs"] is not None:
+            product.item_cogs = row["item_cogs"]
+        choice = selected[str(index)]
+        if choice == "none":
+            continue
+        if choice == "new-item":
+            category = row["category"] or "Uncategorized"
+            if category not in categories:
+                max_order += 1
+                db.session.add(ItemSetting(setting_type="category", value=category, display_order=max_order))
+                categories.add(category)
+            item = Item(name=row["name"], category=category, unit="each", prep_type="items",
+                        sales_mode="simple", on_hand_count=0)
+            db.session.add(item)
+            db.session.flush()
+            db.session.add(ItemUnitConfig(item_id=item.id, receiving_unit="each", base_unit="each",
+                                          conversion_type="fixed", fixed_ratio=1.0))
+            product.item_id, product.beer_id = item.id, None
+        elif choice == "new-beer":
+            beer = Beer(name=row["name"], on_hand_kegs=0)
+            db.session.add(beer)
+            db.session.flush()
+            product.item_id, product.beer_id = None, beer.id
+            if row["price"] is not None:
+                beer.price = float(row["price"])
+        elif choice.startswith("item:"):
+            product.item_id, product.beer_id = int(choice[5:]), None
+        elif choice.startswith("beer:"):
+            beer = beers[int(choice[5:])]
+            product.item_id, product.beer_id = None, beer.id
+            if row["price"] is not None:
+                beer.price = float(row["price"])
+    report.status = "imported"
+    report.imported_at = datetime.utcnow()
+    audit_log(action="create", entity_type="ProductMixReport", entity_id=report.id,
+              message=f"Imported product mix: {report.filename}", details={"products": len(rows)})
+    db.session.commit()
+    flash(f"Imported {len(rows)} products. Inventory quantities were not taken from sales.", "success")
+    return redirect(url_for("product_mix_detail", report_id=report.id))
+
+
+@app.get("/product-mix/<int:report_id>")
+def product_mix_detail(report_id):
+    guard = require_inventory_edit()
+    if guard:
+        return guard
+    report = ProductMixReport.query.filter_by(id=report_id, status="imported").first_or_404()
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(report.archive, validate=True))) as archive:
+        sections = [entry.filename for entry in archive.infolist()
+                    if not entry.is_dir() and entry.filename.lower().endswith(".csv")]
+    return render_template("product_mix_detail.html", report=report, rows=_product_mix_rows(report), sections=sections)
+
+
+@app.get("/product-mix/<int:report_id>/section/<int:section>")
+def product_mix_section(report_id, section):
+    guard = require_inventory_edit()
+    if guard:
+        return guard
+    report = ProductMixReport.query.filter_by(id=report_id, status="imported").first_or_404()
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(report.archive, validate=True))) as archive:
+        sections = [entry for entry in archive.infolist()
+                    if not entry.is_dir() and entry.filename.lower().endswith(".csv")]
+        if section >= len(sections):
+            abort(404)
+        entry = sections[section]
+        try:
+            data = archive.read(entry).decode("utf-8-sig")
+            rows = list(csv.reader(io.StringIO(data, newline="")))
+        except (UnicodeDecodeError, csv.Error, RuntimeError, zipfile.BadZipFile,
+                OSError, EOFError, NotImplementedError, zlib.error) as exc:
+            flash(f"Could not read report section: {exc}", "error")
+            return redirect(url_for("product_mix_detail", report_id=report.id))
+    page = request.args.get("page", 1, type=int)
+    if page is None or page < 1:
+        abort(400)
+    headers = rows[0] if rows else []
+    data_rows = rows[1:]
+    pages = max(1, (len(data_rows) + 99) // 100)
+    if page > pages:
+        abort(404)
+    return render_template("product_mix_section.html", report=report, name=entry.filename,
+                           headers=headers, rows=data_rows[(page - 1) * 100:page * 100],
+                           page=page, pages=pages, section=section)
+
+
+@app.get("/product-mix/<int:report_id>/download")
+def product_mix_download(report_id):
+    guard = require_inventory_edit()
+    if guard:
+        return guard
+    report = ProductMixReport.query.filter_by(id=report_id, status="imported").first_or_404()
+    return send_file(io.BytesIO(base64.b64decode(report.archive, validate=True)), mimetype="application/zip",
+                     as_attachment=True, download_name=report.filename)
 
 
 # ============================================================

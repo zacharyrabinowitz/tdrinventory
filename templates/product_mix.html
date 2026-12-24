@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card">
+  <div class="cardhead"><div><h1>Product Mix</h1>
+    <p class="muted">Import a POS product mix ZIP and review inventory matches before applying changes.</p>
+  </div></div>
+  {% if can_edit_inventory %}
+  <form class="form" action="{{ url_for('product_mix_upload') }}" method="post" enctype="multipart/form-data">
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="field"><label for="mix-file">Product mix ZIP</label>
+      <input id="mix-file" class="input" type="file" name="file" accept=".zip" required>
+    </div>
+    <button class="btn primary" type="submit">Upload and review</button>
+  </form>
+  {% endif %}
+  <p class="muted smalltxt">Sales quantities are not stock. Average prices are used as selling prices after review. Missing costs do not replace existing costs.</p>
+  <h2>Imported reports</h2>
+  {% if reports %}
+  <ul>{% for report in reports %}
+    <li><a href="{{ url_for('product_mix_detail', report_id=report.id) }}">{{ report.filename }}</a> — {{ report.imported_at.strftime('%Y-%m-%d %H:%M') }} UTC</li>
+  {% endfor %}</ul>
+  {% else %}<p class="muted">No reports imported yet.</p>{% endif %}
+  <h2>Product catalog</h2>
+  <div style="overflow-x:auto">
+  <table class="table"><thead><tr><th>Product</th><th>Category</th><th>Selling price</th><th>Item COGS</th><th>Inventory link</th></tr></thead>
+  <tbody>{% for product in products %}
+    <tr><td>{{ product.name }}</td><td>{{ product.category }}</td>
+      <td>{{ product.selling_price if product.selling_price is not none else '—' }}</td>
+      <td>{{ product.item_cogs if product.item_cogs is not none else '—' }}</td>
+      <td>{% if product.item %}<a href="/items/{{ product.item.id }}">{{ product.item.name }}</a>
+        {% elif product.beer %}<a href="/beers/{{ product.beer.id }}/edit">{{ product.beer.name }}</a>
+        {% else %}Not linked{% endif %}</td></tr>
+  {% endfor %}</tbody></table>
+  </div>
+</section>
+{% endblock %}

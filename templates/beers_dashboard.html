@@ -37,6 +37,46 @@ const ALL_BEERS  = [{% for b in beers %}{ id:{{ b.id }}, name:{{ b.name|tojson }
   </div>
 </div>
 
+{% if (can_manage_users or auth_break_glass) and beers %}
+<details class="card" style="margin-bottom:20px; padding:16px;">
+  <summary style="cursor:pointer; font-weight:700;">Bulk delete beers</summary>
+  <p>Choose beers to permanently delete, including their backstock, tap assignments, and all linked beer orders
+    (pending and historical). Product-mix products and reports are kept, but links to deleted beers are removed.
+    Previously imported reports cannot be uploaded again unchanged.
+    <a href="{{ url_for('audit_history') }}">Download a backup first</a>.</p>
+  <form method="post" action="{{ url_for('beers_bulk_delete') }}">
+    <input type="hidden" name="token" value="{{ bulk_delete_token }}">
+    <label><input type="checkbox" id="selectAllBeers"> Select all {{ beers|length }} beers</label>
+    <div style="max-height:260px; overflow-y:auto; margin:10px 0; display:grid; gap:6px;">
+      {% for beer in beers %}
+      <label><input type="checkbox" class="bulk-beer-choice" name="beer_id" value="{{ beer.id }}">
+        {{ beer.name }}{% if beer.brewery %} — {{ beer.brewery }}{% endif %}
+      </label>
+      {% endfor %}
+    </div>
+    <div class="field" style="max-width:250px; margin-bottom:12px;">
+      <label for="bulkBeerConfirmation">Type DELETE to confirm</label>
+      <input class="input" id="bulkBeerConfirmation" name="confirmation" pattern="DELETE" required autocomplete="off">
+    </div>
+    <button class="btn danger" type="submit">Delete selected beers</button>
+  </form>
+</details>
+<script>
+(function() {
+  const selectAll = document.getElementById('selectAllBeers');
+  const choices = Array.from(document.querySelectorAll('.bulk-beer-choice'));
+  selectAll.addEventListener('change', function() {
+    choices.forEach(box => { box.checked = selectAll.checked; });
+  });
+  choices.forEach(box => box.addEventListener('change', function() {
+    const selected = choices.filter(choice => choice.checked).length;
+    selectAll.checked = selected === choices.length;
+    selectAll.indeterminate = selected > 0 && selected < choices.length;
+  }));
+})();
+</script>
+{% endif %}
+
 <!-- ═══════════════════════════════════════════════
      STATS
      ═══════════════════════════════════════════════ -->
