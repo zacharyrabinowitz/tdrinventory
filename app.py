@@ -12,6 +12,7 @@ import hashlib
 import csv
 import zipfile
 import zlib
+import sqlite3
 from decimal import Decimal
 from dataclasses import dataclass
 from datetime import datetime, date, timedelta, timezone
@@ -26,7 +27,7 @@ from flask_sqlalchemy import SQLAlchemy
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from sqlalchemy import func, text, or_, and_
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from werkzeug.security import generate_password_hash, check_password_hash
 from io import BytesIO
 from product_mix import MAX_ARCHIVE_BYTES, parse_product_mix
@@ -10032,8 +10033,22 @@ def settings_save_unit_conversion(item_id):
 # ============================================================
 # INIT DB + MIGRATE + SEED
 # ============================================================
+def create_database_tables():
+    # Multiple server workers can race between create_all's existence check and CREATE TABLE.
+    for attempt in range(len(db.metadata.tables) + 1):
+        try:
+            db.create_all()
+            return
+        except OperationalError as exc:
+            if (attempt == len(db.metadata.tables)
+                    or not isinstance(exc.orig, sqlite3.OperationalError)
+                    or not re.fullmatch(r"(?:table|index) .+ already exists", str(exc.orig), re.IGNORECASE)):
+                raise
+            app.logger.warning("Concurrent database initialization detected; retrying.")
+
+
 with app.app_context():
-    db.create_all()
+    create_database_tables()
     try:
         run_migrations()
     except Exception:

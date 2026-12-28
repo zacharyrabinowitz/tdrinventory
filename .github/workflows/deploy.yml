@@ -15,6 +15,9 @@ jobs:
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
+            set -e
             cd /opt/tdrinventory
-            git pull
+            git pull --ff-only
             sudo systemctl restart tdrinventory
+            sleep 5
+            systemctl is-active --quiet tdrinventory

@@ -1,11 +1,13 @@
 import importlib.util
 import io
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from product_mix import parse_product_mix
 from sqlalchemy import event
@@ -96,6 +98,38 @@ class ProductMixRouteTests(unittest.TestCase):
             "token": self.token, "selection_0": "beer:1",
             "selection_1": "new-item", "selection_2": "none",
         })
+
+    def test_database_initialization_retries_concurrent_table_creation(self):
+        with self.app.app_context():
+            engine = self.db.engine
+            self.module.ProductMixReport.__table__.drop(engine)
+            injected = False
+
+            def create_from_another_worker(conn, cursor, statement, params, context, many):
+                nonlocal injected
+                if not injected and "create table product_mix_reports" in statement.lower():
+                    injected = True
+                    other = sqlite3.connect(engine.url.database)
+                    try:
+                        other.execute(statement)
+                        other.commit()
+                    finally:
+                        other.close()
+
+            event.listen(engine, "before_cursor_execute", create_from_another_worker)
+            try:
+                self.module.create_database_tables()
+            finally:
+                event.remove(engine, "before_cursor_execute", create_from_another_worker)
+            self.assertTrue(injected)
+            self.assertEqual(self.module.ProductMixReport.query.count(), 0)
+
+    def test_database_initialization_surfaces_other_errors(self):
+        error = OperationalError("CREATE TABLE", (), sqlite3.OperationalError("disk I/O error"))
+        with self.app.app_context(), patch.object(self.db, "create_all", side_effect=error) as create:
+            with self.assertRaises(OperationalError):
+                self.module.create_database_tables()
+            create.assert_called_once()
 
     def test_review_import_history_and_repeat(self):
         raw = report_bytes()
